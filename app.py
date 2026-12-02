@@ -1,9 +1,10 @@
 import os
 import time
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.utils import parsedate_to_datetime
-
+import pandas as pd
+import yfinance as yf
 import requests
 from bs4 import BeautifulSoup
 
@@ -14,12 +15,16 @@ DATABASE_NAME = "stock_data"
 STOCK_URL = "https://finance.yahoo.com/most-active"
 MAX_HTTP_ATTEMPTS = 3
 BASE_RETRY_DELAY_SECONDS = 2
-MAX_RETRY_DELAY_SECONDS = 60
+MAX_RETRY_DELAY_SECONDS = 10
 VOLUME_MULTIPLIERS = {
     "K": Decimal("1000"),
     "M": Decimal("1000000"),
     "B": Decimal("1000000000"),
 }
+
+# Yahoo Finance treats the end date as exclusive, so this includes data through Dec 1.
+START_DATE = "2026-01-01"
+END_DATE = "2026-12-02"
 
 
 def _parse_market_value(value):
@@ -159,8 +164,63 @@ def fetch_stock_html(url=STOCK_URL):
     raise RuntimeError("Stock request retries ended unexpectedly.")
 
 
-def gather_stock_data(conn, url=STOCK_URL):
-    records = parse_stock_table(fetch_stock_html(url))
+def gather_stock_data(conn, stock_data):
+    if stock_data is None or stock_data.empty:
+        raise ValueError("No historical stock data was returned.")
+
+    try:
+        history_dates = pd.DatetimeIndex(pd.to_datetime(stock_data.index))
+    except (TypeError, ValueError) as err:
+        raise ValueError("Historical stock data has invalid dates.") from err
+    if history_dates.tz is not None:
+        history_dates = history_dates.tz_localize(None)
+    date_range = (history_dates >= pd.Timestamp(START_DATE)) & (
+        history_dates < pd.Timestamp(END_DATE)
+    )
+    stock_data = stock_data.loc[date_range]
+    if stock_data.empty:
+        raise ValueError("No historical stock data was returned for the requested dates.")
+
+    def get_history_values(field):
+        if isinstance(stock_data.columns, pd.MultiIndex):
+            matching_columns = [
+                column
+                for column in stock_data.columns
+                if field.casefold()
+                in {str(level).casefold() for level in column}
+            ]
+            ticker_columns = [
+                column
+                for column in matching_columns
+                if "AAPL" in {str(level).upper() for level in column}
+            ]
+            matching_columns = ticker_columns or matching_columns
+            if len(matching_columns) != 1:
+                raise ValueError(f"Could not identify a unique {field} column.")
+            values = stock_data[matching_columns[0]]
+        else:
+            if field not in stock_data.columns:
+                raise ValueError(f"Historical stock data is missing {field}.")
+            values = stock_data[field]
+
+        if isinstance(values, pd.DataFrame):
+            raise ValueError(f"Historical stock data has ambiguous {field} columns.")
+        return pd.to_numeric(values, errors="coerce").dropna()
+
+    close_values = get_history_values("Close")
+    volume_values = get_history_values("Volume")
+    if close_values.empty or volume_values.empty:
+        raise ValueError("Historical stock data has no valid close prices or volumes.")
+
+    average_price = Decimal(str(close_values.mean()))
+    average_volume = Decimal(str(volume_values.mean())).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    )
+    if not average_price.is_finite() or average_price < 0:
+        raise ValueError("Historical stock data has an invalid average close price.")
+    if not average_volume.is_finite() or average_volume < 0:
+        raise ValueError("Historical stock data has an invalid average volume.")
+    records = [("AAPL", average_price, int(average_volume))]
 
     cursor = conn.cursor()
     try:
@@ -193,7 +253,7 @@ def load_stock_data(conn):
 
 
 def print_stock_table(records):
-    headers = ("Symbol", "Price", "Volume")
+    headers = ("Symbol", "Average Price", "Average Volume")
     rows = [
         (str(symbol), f"${Decimal(price):,.4f}", f"{int(volume):,}")
         for symbol, price, volume in records
@@ -231,11 +291,19 @@ def main():
     try:
         initialize_database(conn)
         try:
-            count = gather_stock_data(conn)
-            print(f"Updated {count} stock records.")
-        except requests.HTTPError as err:
-            if err.response is None or err.response.status_code != 429:
-                raise
+            stock_data = yf.download(
+                tickers="AAPL",
+                start=START_DATE,
+                end=END_DATE,
+                auto_adjust=False,
+                progress=False,
+                threads=False,
+                timeout=20,
+            )
+            count = gather_stock_data(conn, stock_data)
+            print(f"Updated {count} annual average stock record(s).")
+
+        except yf.exceptions.YFRateLimitError:
             print("Yahoo Finance rate-limited this refresh; showing saved data.")
         except ValueError as err:
             print(f"Could not parse the latest stock response ({err}); showing saved data.")
