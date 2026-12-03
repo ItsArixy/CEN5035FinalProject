@@ -3,6 +3,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlparse
 import pandas as pd
 import yfinance as yf
 import requests
@@ -12,7 +13,7 @@ import connection
 
 
 DATABASE_NAME = "stock_data"
-STOCK_URL = "https://finance.yahoo.com/most-active"
+DEFAULT_STOCK_URL = "https://www.tradingview.com/markets/stocks-usa/market-movers-active/"
 MAX_HTTP_ATTEMPTS = 3
 BASE_RETRY_DELAY_SECONDS = 2
 MAX_RETRY_DELAY_SECONDS = 10
@@ -29,6 +30,10 @@ END_DATE = "2026-12-02"
 
 def _parse_market_value(value):
     cleaned = value.strip().replace("$", "").replace(",", "").replace(" ", "")
+    if cleaned.upper().startswith("USD"):
+        cleaned = cleaned[3:]
+    elif cleaned.upper().endswith("USD"):
+        cleaned = cleaned[:-3]
     multiplier = Decimal(1)
     if cleaned and cleaned[-1].upper() in VOLUME_MULTIPLIERS:
         multiplier = VOLUME_MULTIPLIERS[cleaned[-1].upper()]
@@ -49,22 +54,46 @@ def parse_stock_table(html):
     matching_table_found = False
     for table in soup.find_all("table"):
         headers = [
-            cell.get_text(" ", strip=True).lower()
+            " ".join(cell.get_text(" ", strip=True).replace("\xa0", " ").split()).lower()
             for cell in table.find_all("th")
         ]
         symbol_index = next(
-            (index for index, header in enumerate(headers) if header == "symbol"),
+            (
+                index
+                for index, header in enumerate(headers)
+                if header in ("symbol", "ticker", "stock symbol")
+            ),
             None,
         )
         price_index = next(
-            (index for index, header in enumerate(headers) if header.startswith("price")),
+            (
+                index
+                for index, header in enumerate(headers)
+                if header in ("price", "last", "last price", "last sale")
+            ),
             None,
         )
+        if price_index is None:
+            price_index = next(
+                (
+                    index
+                    for index, header in enumerate(headers)
+                    if header.startswith("price (")
+                ),
+                None,
+            )
         volume_index = next(
             (
                 index
                 for index, header in enumerate(headers)
-                if header in ("volume", "volume (intraday)")
+                if header in (
+                    "volume",
+                    "volume (intraday)",
+                    "volume (daily)",
+                    "avg. volume",
+                    "average volume",
+                    "vol",
+                )
             ),
             None,
         )
@@ -78,7 +107,12 @@ def parse_stock_table(html):
             if not cells or max(symbol_index, price_index, volume_index) >= len(cells):
                 continue
 
-            symbol = cells[symbol_index].get_text(strip=True)
+            ticker_link = cells[symbol_index].find("a")
+            symbol = (
+                ticker_link.get_text(strip=True)
+                if ticker_link
+                else cells[symbol_index].get_text(strip=True)
+            )
             if not symbol:
                 continue
             price = _parse_market_value(cells[price_index].get_text(strip=True))
@@ -116,6 +150,18 @@ def initialize_database(conn):
             )
             """
         )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stock_snapshots (
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                symbol VARCHAR(20) NOT NULL,
+                source_url VARCHAR(2048) NOT NULL,
+                price DECIMAL(16, 4) NOT NULL,
+                volume BIGINT NOT NULL,
+                fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         conn.commit()
     finally:
         cursor.close()
@@ -147,7 +193,11 @@ def _retry_delay(response, retry_number):
     return delay
 
 
-def fetch_stock_html(url=STOCK_URL):
+def fetch_stock_html(url=DEFAULT_STOCK_URL):
+    parsed_url = urlparse(url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        raise ValueError("Enter a valid HTTP or HTTPS stock page URL.")
+
     for attempt in range(1, MAX_HTTP_ATTEMPTS + 1):
         response = requests.get(url, timeout=20)
         if response.status_code != 429:
@@ -162,6 +212,42 @@ def fetch_stock_html(url=STOCK_URL):
         time.sleep(delay)
 
     raise RuntimeError("Stock request retries ended unexpectedly.")
+
+
+def store_stock_page(conn, url):
+    records = parse_stock_table(fetch_stock_html(url))
+    cursor = conn.cursor()
+    try:
+        cursor.executemany(
+            """
+            INSERT INTO stock_snapshots (symbol, source_url, price, volume)
+            VALUES (%s, %s, %s, %s)
+            """,
+            [
+                (symbol, url, price, volume)
+                for symbol, price, volume in records
+            ],
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+    return records
+
+
+def load_stock_snapshots(conn):
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT symbol, price, volume, source_url, fetched_at
+            FROM stock_snapshots
+            ORDER BY fetched_at DESC, id DESC
+            LIMIT 100
+            """
+        )
+        return cursor.fetchall()
+    finally:
+        cursor.close()
 
 
 def gather_stock_data(conn, stock_data):
@@ -279,7 +365,8 @@ def print_stock_table(records):
 
 def main():
     password = os.environ.get("DB_PASSWORD")
-    password = "myLildiddle11"  # Hardcoded password for testing purposes
+    password = "myLildiddle11"  # Temporary hardcoded password for testing; remove in production
+
     if not password:
         raise RuntimeError("Set the DB_PASSWORD environment variable before running.")
 
